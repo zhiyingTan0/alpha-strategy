@@ -10,6 +10,7 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import inspect
 
 import matplotlib
 matplotlib.use("Agg")
@@ -29,7 +30,6 @@ from config import (
 )
 from data import load_dataset
 from strategies import STRATEGY_REGISTRY
-from strategies.laddered_dip import laddered_dip_weights
 
 
 def run_weights(rets: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, float]:
@@ -73,18 +73,21 @@ def plot_position_vs_price(
     full_df: pd.DataFrame,
     pre_df: pd.DataFrame,
     eval_df: pd.DataFrame,
-    ladder_w: np.ndarray,
-    ladder_eq: np.ndarray,
+    strat_w: np.ndarray,
+    strat_eq: np.ndarray,
     bh_eq: np.ndarray,
     out_path,
+    strat_name: str = "Laddered Dip & ATH-Exit",
+    strat_color: str = "#d97706",
+    buy_label: str = "Ladder Buy",
 ) -> None:
-    """Save 2-panel QQQ price/equity vs. Laddered Dip position-weight chart."""
+    """Save 2-panel QQQ price/equity vs. strategy daily position-weight chart."""
     p_all = np.exp(full_df[f"{RISK_ASSET}_ret"].cumsum())
     q_sub = (p_all.loc[eval_df.index] / float(p_all.loc[eval_df.index].iloc[0])).to_numpy()
     pre_max = float(p_all.loc[pre_df.index].max()) if len(pre_df) > 0 else float(p_all.loc[eval_df.index[0]])
     ath_sub = np.maximum(pre_max / float(p_all.loc[eval_df.index].iloc[0]), np.maximum.accumulate(q_sub))
 
-    w_pct = ladder_w[:, RISK_IDX] * 100.0
+    w_pct = strat_w[:, RISK_IDX] * 100.0
     dw = np.diff(w_pct, prepend=0.0)
     buy_idx = np.where(dw > 1e-6)[0]
     sell_idx = np.where(dw < -1e-6)[0]
@@ -96,20 +99,20 @@ def plot_position_vs_price(
     )
     ax1.plot(dates, bh_eq, label=f"{RISK_ASSET} Buy & Hold", color="#dc2626", linewidth=1.7)
     ax1.plot(dates, ath_sub, label=f"{RISK_ASSET} Running ATH", color="#94a3b8", linestyle=":", linewidth=1.2)
-    ax1.plot(dates, ladder_eq, label="Laddered Dip & ATH-Exit", color="#d97706", linewidth=2.2)
+    ax1.plot(dates, strat_eq, label=strat_name, color=strat_color, linewidth=2.2)
     if len(buy_idx) > 0:
-        ax1.scatter(dates[buy_idx], q_sub[buy_idx], marker="^", s=48, color="#16a34a", zorder=6, label="Dip Buy")
+        ax1.scatter(dates[buy_idx], q_sub[buy_idx], marker="^", s=48, color="#16a34a", zorder=6, label=buy_label)
     if len(sell_idx) > 0:
         ax1.scatter(dates[sell_idx], q_sub[sell_idx], marker="v", s=58, color="#2563eb", zorder=6, label="ATH+5% & MACD Sell (-50%)")
     if use_log:
         ax1.set_yscale("log")
     ax1.set_ylabel("Equity / Price" + (" (log scale)" if use_log else ""))
-    ax1.set_title(f"Laddered Dip & ATH-Exit vs. {RISK_ASSET} ({dates[0].date()} ~ {dates[-1].date()})")
+    ax1.set_title(f"{strat_name} vs. {RISK_ASSET} ({dates[0].date()} ~ {dates[-1].date()})")
     ax1.legend(loc="upper left", fontsize=8.5, ncol=2)
     ax1.grid(True, alpha=0.25, which="both")
 
-    ax2.step(dates, w_pct, where="post", color="#0284c7", linewidth=1.6, label=f"{RISK_ASSET} Position Weight (%)")
-    ax2.fill_between(dates, 0, w_pct, step="post", color="#38bdf8", alpha=0.28)
+    ax2.step(dates, w_pct, where="post", color=strat_color, linewidth=1.6, label=f"{RISK_ASSET} Position Weight (%)")
+    ax2.fill_between(dates, 0, w_pct, step="post", color=strat_color, alpha=0.22)
     ax2.set_ylim(-3, 105)
     ax2.set_ylabel(f"{RISK_ASSET} Position (%)")
     ax2.set_xlabel("Date")
@@ -119,7 +122,7 @@ def plot_position_vs_price(
     fig.tight_layout()
     fig.savefig(out_path, dpi=140)
     plt.close(fig)
-    print(f"[plot] Saved position vs. {RISK_ASSET} chart -> {out_path}")
+    print(f"[plot] Saved {strat_name} position vs. {RISK_ASSET} chart -> {out_path}")
 
 
 def plot_equity_and_drawdown(
@@ -130,8 +133,12 @@ def plot_equity_and_drawdown(
     """Save 2-panel Equity Curve & Underwater Drawdown comparison chart."""
     dates = eval_df.index
     use_log = len(eval_df) > 750
-    colors = {"Laddered Dip & ATH-Exit": "#d97706", f"{RISK_ASSET} Buy & Hold": "#dc2626"}
-    palette = ["#2563eb", "#16a34a", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
+    colors = {
+        "Right-Side Rebound Ladder": "#2563eb",
+        "Laddered Dip & ATH-Exit": "#d97706",
+        f"{RISK_ASSET} Buy & Hold": "#dc2626",
+    }
+    palette = ["#16a34a", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
 
     fig, (ax1, ax2) = plt.subplots(
         2, 1, figsize=(11.5, 6.5), sharex=True, gridspec_kw={"height_ratios": [1.6, 1.0]}
@@ -220,24 +227,44 @@ def main() -> None:
             # Base value is end of prior year (i0 - 1) if available, else day i0
             base_idx = max(0, i0 - 1) if i0 > 0 else 0
             r_yr = eq[i1] / eq[base_idx] - 1.0
-            rec[f"{name} Return"] = f"{r_yr:+.1%}"
-        rec[f"Ladder Avg {RISK_ASSET} Wt"] = f"{weights_map['Laddered Dip & ATH-Exit'][mask, RISK_IDX].mean():.1%}"
+            rec[f"{name} Ret"] = f"{r_yr:+.1%}"
+        for name, w_arr in weights_map.items():
+            if name != f"{RISK_ASSET} Buy & Hold":
+                rec[f"{name} AvgWt"] = f"{w_arr[mask, RISK_IDX].mean():.1%}"
         yr_rows.append(rec)
     print(pd.DataFrame(yr_rows).set_index("Year").to_string())
 
     if args.show_trades:
-        _, trades_df = laddered_dip_weights(full_df, pre_df, eval_df, return_trades=True)
-        print(f"\n===== Laddered Dip & ATH-Exit Trade Log ({len(trades_df)} events) =====")
-        if len(trades_df) > 0:
-            print(trades_df.to_string(index=False))
+        for name, strat_fn in STRATEGY_REGISTRY.items():
+            if "return_trades" in inspect.signature(strat_fn).parameters:
+                _, trades_df = strat_fn(full_df, pre_df, eval_df, return_trades=True)
+                print(f"\n===== {name} Trade Log ({len(trades_df)} events) =====")
+                if len(trades_df) > 0:
+                    print(trades_df.to_string(index=False))
 
-    plot_position_vs_price(
-        full_df, pre_df, eval_df,
-        weights_map["Laddered Dip & ATH-Exit"],
-        curves["Laddered Dip & ATH-Exit"],
-        curves[f"{RISK_ASSET} Buy & Hold"],
-        RESULTS_DIR / "ladder_position_vs_qqq.png",
-    )
+    bh_name = f"{RISK_ASSET} Buy & Hold"
+    if "Right-Side Rebound Ladder" in weights_map and bh_name in curves:
+        plot_position_vs_price(
+            full_df, pre_df, eval_df,
+            weights_map["Right-Side Rebound Ladder"],
+            curves["Right-Side Rebound Ladder"],
+            curves[bh_name],
+            RESULTS_DIR / "right_side_position_vs_qqq.png",
+            strat_name="Right-Side Rebound Ladder",
+            strat_color="#2563eb",
+            buy_label="Right-Side Rebound Buy (+10%)",
+        )
+    if "Laddered Dip & ATH-Exit" in weights_map and bh_name in curves:
+        plot_position_vs_price(
+            full_df, pre_df, eval_df,
+            weights_map["Laddered Dip & ATH-Exit"],
+            curves["Laddered Dip & ATH-Exit"],
+            curves[bh_name],
+            RESULTS_DIR / "ladder_position_vs_qqq.png",
+            strat_name="Laddered Dip & ATH-Exit",
+            strat_color="#d97706",
+            buy_label="Left-Side Dip Buy",
+        )
     plot_equity_and_drawdown(
         eval_df,
         curves,

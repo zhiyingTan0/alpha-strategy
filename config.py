@@ -31,8 +31,21 @@ BUY_RUNGS = [
 ]
 ALL_IN_DD = 0.30                  # Drop >= 30% -> 100% QQQ (All-in)
 
-# Sell rule parameters
+# Sell rule parameters (shared by Left-Side and Right-Side Ladder strategies)
 PROFIT_BUFFER = 0.05              # Require >= +5% breakout above prior ATH before selling
 NEAR_ATH_TOL = 0.95               # Must be within 5% of latest running ATH
 SELL_STEP = 0.50                  # Reduce QQQ weight by -50% on bearish MACD crossover
 REARM_GAIN = 0.04                 # Re-arm MACD sell if running ATH climbs >= +4% higher
+
+# ---------------- Right-Side Rebound Ladder Parameters ----------------
+RS_ENTRY_CEILING = 0.95           # Stop buying once price > 0.95 * P1 (also min 5% dip from P1)
+RS_FIRST_REBOUND = 0.05           # First buy triggers at P2 + 0.05 * (P1 - P2)
+RS_NEXT_REBOUND = 0.05            # Subsequent daily buys trigger every +0.05 * (P1 - P2) above last buy
+RS_ADD_WEIGHT = 0.10              # Add +10% QQQ per confirmed rebound step (max 1 add per day)
+# Max cumulative QQQ weight budget by peak-to-trough drawdown (delta / P1):
+RS_DD_CAPS = [
+    (0.05, 0.40),  #  5% ~ 10% dip -> cap cumulative QQQ at 40%
+    (0.10, 0.60),  # 10% ~ 15% dip -> cap cumulative QQQ at 60%
+    (0.15, 0.80),  # 15% ~ 20% dip -> cap cumulative QQQ at 80%
+    (0.20, 1.00),  # >= 20% dip    -> allow up to 100% QQQ
+]
