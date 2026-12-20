@@ -2,10 +2,13 @@
 
 一个轻量、模块化、零未来函数（Zero Look-Ahead Bias）的多策略量化回测与对比仓库。每个策略放在 `strategies/` 下的独立文件中，方便持续新增策略并统一对比长期收益、夏普比率、回撤与年度表现。
 
-目前已内置三个策略：
-1. **`Right-Side Rebound Ladder`**：`QQQ` 右侧反弹阶梯建仓 + 新高突破 MACD 死叉止盈策略
-2. **`Laddered Dip & ATH-Exit`**：`QQQ` 左侧阶梯抄底 + 新高突破 MACD 死叉止盈策略
-3. **`QQQ Buy & Hold`**：`100% QQQ` 买入并持有基准策略
+目前已内置策略：
+1. **`Right-Side Rebound Ladder`**（1x `QQQ`）：右侧反弹阶梯建仓 + 新高突破 MACD 死叉止盈策略
+2. **`Laddered Dip & ATH-Exit`**（1x `QQQ`）：左侧阶梯抄底 + 新高突破 MACD 死叉止盈策略
+3. **`TQQQ 200d-SMA (3x Bull)`**（`strategies/leveraged/`）：`QQQ` 从下方上穿 `SMA200` 全仓 `100% TQQQ`，跌破清仓转 `100% SGOV`
+4. **`SQQQ 200d-SMA (3x Bear)`**（`strategies/leveraged/`）：`QQQ` 从上方跌破 `SMA200` 全仓 `100% SQQQ`，上穿清仓转 `100% SGOV`
+5. **`TQQQ/SQQQ 200d-SMA Switch`**（`strategies/leveraged/`）：`QQQ` 上穿 `SMA200` 卖 `SQQQ` 全仓 `100% TQQQ`，跌破 `SMA200` 卖 `TQQQ` 全仓 `100% SQQQ`
+6. **`QQQ Buy & Hold`**：`100% QQQ` 买入并持有基准策略
 
 闲置现金仓位自动配置于 **`SGOV`**（0–3 个月美国国债 ETF，使用 Yahoo Finance 分红复权总收益价格，自动计入每月国债利息收益；2020-05-26 `SGOV` 上市前自动用同类型 1–3 月国债 ETF `BIL` 等比拼接）。
 
@@ -20,9 +23,14 @@ alpha-strategy/
 ├── backtest.py                   # 主回测入口：多策略绩效表、逐年收益表、交易日志、自动画图
 ├── strategies/
 │   ├── __init__.py               # 策略注册表 STRATEGY_REGISTRY（新增策略在此注册即可自动对比）
-│   ├── right_side_ladder.py      # 策略 1（独立文件）：右侧反弹阶梯买入 + ATH+5% & MACD 死叉止盈
-│   ├── laddered_dip.py           # 策略 2（独立文件）：左侧阶梯抄底 + ATH+5% & MACD 死叉止盈
-│   └── buy_and_hold.py           # 策略 3（独立文件）：100% QQQ Buy & Hold 基准
+│   ├── right_side_ladder.py      # 1x 策略 1：右侧反弹阶梯买入 + ATH+5% & MACD 死叉止盈
+│   ├── laddered_dip.py           # 1x 策略 2：左侧阶梯抄底 + ATH+5% & MACD 死叉止盈
+│   ├── buy_and_hold.py           # 1x 策略 3：100% QQQ Buy & Hold 基准
+│   └── leveraged/                # 2x / 3x 杠杆及反向 ETF 策略专属目录
+│       ├── __init__.py
+│       ├── tqqq_sma200.py        # 3x 做多：QQQ 上穿 SMA200 -> 100% TQQQ，下穿 -> 100% SGOV
+│       ├── sqqq_sma200.py        # 3x 做空：QQQ 下穿 SMA200 -> 100% SQQQ，上穿 -> 100% SGOV
+│       └── tqqq_sqqq_sma200.py   # 3x 多空双向切换：上穿 SMA200 -> 100% TQQQ，下穿 -> 100% SQQQ
 ├── requirements.txt              # Python 依赖（仅需 numpy / pandas / matplotlib / yfinance / requests）
 ├── data/cache/                   # 本地行情缓存目录（首次运行后秒开）
 └── results/                      # 自动生成的对比图输出目录
@@ -85,8 +93,8 @@ python backtest.py --synthetic
 * **核心思想（右侧交易）**：下跌途中绝不盲目接飞刀，跟踪从前高 $P_1$ 到局部最低点 $P_2$ 的最大跌幅 $\Delta = P_1 - P_2$，仅在确认底部企稳反弹后分批右侧加仓，最高买到 $0.95 P_1$ 为止。
 * **状态转移与加仓规则**：
   * **开启周期与寻底**：当价格跌破 $0.95 P_1$（即回撤 $\ge 5\%$）时进入观察周期，记录前高 $P_1$ 与局部低点 $P_2$。若价格继续创新低（$P_t < P_2$），不买入，仅更新局部最低点 $P_2 \leftarrow P_t$ 并扩大 $\Delta = P_1 - P_2$。
-  * **首次右侧确认买入**：当价格从局部最低点 $P_2$ 反弹达到 $P_2 + 0.05 \Delta$（且 $P_t \le 0.95 P_1$）时，买入 **`+10% QQQ`**，记录本次买入锚点 $P_{\text{anchor}} = P_t$。
-  * **持续反弹继续加仓**：此后每个交易日，只要价格继续向上反弹超过 $P_{\text{anchor}} + 0.05 \Delta$（且 $P_t \le 0.95 P_1$），继续加仓 **`+10% QQQ`** 并更新 $P_{\text{anchor}} = P_t$（每日最多触发一档 `+10%`，防止熊市单日逼空假阳线一次性打满仓位）。
+  * **首次右侧确认买入**：当价格从局部最低点 $P_2$ 反弹达到 $P_2 + 0.05 \Delta$（且 $P_t \le 0.95 P_1$）时，买入 **`+15% QQQ`**（总资金的 `15%`），记录本次买入锚点 $P_{\text{anchor}} = P_t$。
+  * **持续反弹继续加仓**：此后每个交易日，只要价格继续向上反弹超过 $P_{\text{anchor}} + 0.05 \Delta$（且 $P_t \le 0.95 P_1$），继续加仓 **`+15% QQQ`** 并更新 $P_{\text{anchor}} = P_t$（每日最多触发一档 `+15%`，防止熊市单日逼空假阳线一次性打满仓位）。
   * **二次探底继续原算法**：若反弹途中再次掉头跌破局部最低点 $P_2$，则自动更新新低 $P_2 \leftarrow P_t$、重置反弹锚点，从更低的新底部按更大的 $\Delta$ 继续执行上述右侧反弹加仓算法。
   * **回撤深度仓位预算（`RS_DD_CAPS`）**：按本轮最大回撤深度 $\Delta / P_1$ 动态限制累计总仓位上限（回撤 `5–10%` 最高 `40%`，`10–15%` 最高 `60%`，`15–20%` 最高 `80%`，$\ge 20\%$ 允许 `100%` 满仓），避免浅幅震荡提前耗尽大跌时的现金弹药。
   * **买入上限与高位止盈**：价格回到 $0.95 P_1$ 以上停止追高；止盈规则与左侧策略完全一致（突破 $1.05 P_1$ + 距最新高点 $5\%$ 内 + 日线 MACD 死叉减仓 `-50%`）。
@@ -104,7 +112,13 @@ python backtest.py --synthetic
   * 当 `QQQ` 反弹突破前高 **`+5%` 利润垫**（`price >= 1.05 * prior_ath`）、处于最新历史高点附近（`price >= 0.95 * running_ath`），且出现 **日线 MACD 柱状图死叉**（从 `> 0` 跌破至 `<= 0`）时，减仓 **`-50% QQQ`** 转入 `SGOV`。
   * 若减仓后仍有剩余仓位且 `QQQ` 继续创新高涨超上次止盈高点 `+4%`，止盈信号自动重新激活；一旦从最新历史高点再次回撤 $\ge 5\%$，开启新一轮抄底周期。
 
-### 3. `strategies/buy_and_hold.py` — `QQQ Buy & Hold`
+### 3. `strategies/leveraged/` — 2x / 3x 杠杆与反向 ETF 策略包
+* **`tqqq_sma200.py`（`TQQQ 200d-SMA (3x Bull)`）**：`QQQ` 从下方上穿 `200d SMA` 买入 **`100% TQQQ`**；从上方跌破 `200d SMA` 全部卖出转入 **`100% SGOV`**。
+* **`sqqq_sma200.py`（`SQQQ 200d-SMA (3x Bear)`）**：`QQQ` 从上方跌破 `200d SMA` 买入 **`100% SQQQ`**；从下方上穿 `200d SMA` 全部卖出转入 **`100% SGOV`**。
+* **`tqqq_sqqq_sma200.py`（`TQQQ/SQQQ 200d-SMA Switch`）**：结合多空双向 `3x`，当 `QQQ` 从下方上穿 `200d SMA` 时清仓 `SQQQ` 并全仓 **`100% TQQQ`**；当 `QQQ` 从上方跌破 `200d SMA` 时清仓 `TQQQ` 并全仓 **`100% SQQQ`**（满仓双向切换扣除双边 `4 bps` 换手费）。
+* **信号与成交价格规则（MOC 收盘成交，零未来函数）**：第 `t` 日收盘观察信号，按第 `t` 日收盘价（Market-On-Close，如美东 15:59–16:00 收盘单）调仓成交，持有仓位享受第 `t` 日收盘至第 `t + 1` 日收盘的收益率（`log(Close[t+1] / Close[t])`），不会偷看第 `t` 日当天的涨跌。
+
+### 4. `strategies/buy_and_hold.py` — `QQQ Buy & Hold`
 * 全程 `100%` 持有 `QQQ`（分红复权总收益），作为市场基准。
 
 ---

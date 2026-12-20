@@ -42,10 +42,13 @@ def laddered_dip_weights(
     return_trades: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, pd.DataFrame]:
     """Generate daily target weights [w_QQQ, w_SGOV] across `eval_df`."""
+    close_col = f"{RISK_ASSET}_close"
     ret_col = f"{RISK_ASSET}_ret"
     macd_col = f"{RISK_ASSET}_macd"
 
-    p_all = np.exp(full_df[ret_col].cumsum())
+    has_close = close_col in full_df.columns
+    p_all = full_df[close_col] if has_close else np.exp(full_df[ret_col].cumsum())
+    fmt_p = (lambda v: f"${v:.2f}") if has_close else (lambda v: f"{v:.4f}x")
     pre_ath = float(p_all.loc[pre_df.index].max()) if len(pre_df) > 0 else float(p_all.loc[eval_df.index[0]])
 
     p_eval = p_all.loc[eval_df.index].to_numpy(dtype=float)
@@ -53,6 +56,7 @@ def laddered_dip_weights(
     prev_pre_macd = float(pre_df[macd_col].iloc[-1]) if len(pre_df) > 0 else float(macd_eval[0])
 
     w_mkt = 0.0
+    avg_cost = 0.0
     running_ath = pre_ath
     prior_ath = pre_ath
     reclaimed_ath = True
@@ -90,22 +94,30 @@ def laddered_dip_weights(
                     w_mkt = min(1.0, w_mkt + add_w)
                     bought[th] = True
                     if w_mkt > prev_w:
+                        added = w_mkt - prev_w
+                        avg_cost = (prev_w * avg_cost + added * price) / w_mkt
                         trades.append({
                             "date": dt.strftime("%Y-%m-%d"),
-                            "action": f"BUY +{w_mkt - prev_w:.0%}",
-                            "trigger": f"DD {dd_cycle:.1%} >= {th:.0%}",
+                            "action": f"BUY +{added:.0%}",
+                            "price": fmt_p(price),
+                            "avg_buy_price": fmt_p(avg_cost),
                             "new_qqq_weight": f"{w_mkt:.0%}",
+                            "trigger": f"P1={fmt_p(prior_ath)} (DD {dd_cycle:.1%} >= {th:.0%})",
                         })
             if dd_cycle >= ALL_IN_DD and not bought[ALL_IN_DD]:
                 prev_w = w_mkt
                 w_mkt = 1.0
                 bought[ALL_IN_DD] = True
                 if w_mkt > prev_w:
+                    added = w_mkt - prev_w
+                    avg_cost = (prev_w * avg_cost + added * price) / w_mkt
                     trades.append({
                         "date": dt.strftime("%Y-%m-%d"),
-                        "action": f"BUY ALL-IN (+{w_mkt - prev_w:.0%})",
-                        "trigger": f"DD {dd_cycle:.1%} >= {ALL_IN_DD:.0%}",
+                        "action": f"BUY ALL-IN (+{added:.0%})",
+                        "price": fmt_p(price),
+                        "avg_buy_price": fmt_p(avg_cost),
                         "new_qqq_weight": "100%",
+                        "trigger": f"P1={fmt_p(prior_ath)} (DD {dd_cycle:.1%} >= {ALL_IN_DD:.0%})",
                     })
             if price >= prior_ath:
                 reclaimed_ath = True
@@ -117,18 +129,26 @@ def laddered_dip_weights(
                 and macd_prev > 0.0 and macd_now <= 0.0):
             prev_w = w_mkt
             w_mkt = max(0.0, w_mkt - SELL_STEP)
+            sold_w = prev_w - w_mkt
+            pnl_vs_avg = (price / avg_cost - 1.0) if avg_cost > 0.0 else 0.0
             sold_macd = True
             last_sell_ath = running_ath
             trades.append({
                 "date": dt.strftime("%Y-%m-%d"),
-                "action": f"SELL -{prev_w - w_mkt:.0%}",
-                "trigger": f"ATH+{PROFIT_BUFFER:.0%} & MACD cross",
+                "action": f"SELL -{sold_w:.0%}",
+                "price": fmt_p(price),
+                "avg_buy_price": fmt_p(avg_cost),
                 "new_qqq_weight": f"{w_mkt:.0%}",
+                "trigger": f"ATH+{PROFIT_BUFFER:.0%} & MACD cross ({pnl_vs_avg:+.1%} vs avg buy)",
             })
+            if w_mkt <= 1e-9:
+                w_mkt = 0.0
+                avg_cost = 0.0
 
         out[t, RISK_IDX] = w_mkt
         out[t, CASH_IDX] = 1.0 - w_mkt
 
     if return_trades:
-        return out, pd.DataFrame(trades)
+        cols = ["date", "action", "price", "avg_buy_price", "new_qqq_weight", "trigger"]
+        return out, pd.DataFrame(trades, columns=cols)
     return out

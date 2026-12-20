@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from config import ASSETS, CACHE_DIR, CASH_ASSET, RISK_ASSET, WARMUP_START
+from config import ASSETS, CACHE_DIR, CASH_ASSET, INV_ASSET, LEV_ASSET, RISK_ASSET, WARMUP_START
 
 UA = {"User-Agent": "Mozilla/5.0 (alpha-strategy)"}
 
@@ -92,12 +92,15 @@ def fetch_prices(start: str = WARMUP_START) -> pd.DataFrame:
 def build_from_closes(closes: pd.DataFrame) -> pd.DataFrame:
     closes = closes.ffill()
     log_rets = np.log(closes / closes.shift(1))
-    df = pd.DataFrame({
+    cols: dict[str, pd.Series] = {
+        f"{RISK_ASSET}_close": closes[RISK_ASSET],
+        f"{LEV_ASSET}_close": closes[LEV_ASSET],
+        f"{INV_ASSET}_close": closes[INV_ASSET],
         f"{RISK_ASSET}_macd": macd_hist(closes[RISK_ASSET]),
-        f"{RISK_ASSET}_ret": log_rets[RISK_ASSET],
-        f"{CASH_ASSET}_ret": log_rets[CASH_ASSET],
-    })
-    df = df.dropna()
+    }
+    for asset in ASSETS:
+        cols[f"{asset}_ret"] = log_rets[asset]
+    df = pd.DataFrame(cols).dropna()
     df.index.name = "date"
     return df
 
@@ -109,9 +112,20 @@ def make_synthetic(seed: int = 7) -> pd.DataFrame:
     regime = np.repeat(rng.integers(0, 3, n // 70 + 1), 70)[:n]
     drifts = np.array([0.0009, -0.0014, 0.0003])[regime]
     vols = np.array([0.009, 0.022, 0.012])[regime]
-    qqq = pd.Series(100.0 * np.exp(np.cumsum(drifts + vols * rng.standard_normal(n))), index=dates)
-    sgov = pd.Series(100.0 * np.exp(np.cumsum(np.full(n, 0.00012))), index=dates)
-    return build_from_closes(pd.DataFrame({RISK_ASSET: qqq, CASH_ASSET: sgov}))
+    q_lr = drifts + vols * rng.standard_normal(n)
+    s_lr = np.full(n, 0.00012)
+    t_simple = np.clip(3.0 * np.expm1(q_lr) - 2.0 * np.expm1(s_lr) - 0.0088 / 252.0, -0.95, None)
+    sq_simple = np.clip(-3.0 * np.expm1(q_lr) + np.expm1(s_lr) - 0.0095 / 252.0, -0.95, None)
+    qqq = pd.Series(100.0 * np.exp(np.cumsum(q_lr)), index=dates)
+    sgov = pd.Series(100.0 * np.exp(np.cumsum(s_lr)), index=dates)
+    tqqq = pd.Series(50.0 * np.exp(np.cumsum(np.log1p(t_simple))), index=dates)
+    sqqq = pd.Series(50.0 * np.exp(np.cumsum(np.log1p(sq_simple))), index=dates)
+    return build_from_closes(pd.DataFrame({
+        RISK_ASSET: qqq,
+        CASH_ASSET: sgov,
+        LEV_ASSET: tqqq,
+        INV_ASSET: sqqq,
+    }))
 
 
 def load_dataset(refresh: bool = False, synthetic: bool = False) -> pd.DataFrame:
@@ -119,14 +133,37 @@ def load_dataset(refresh: bool = False, synthetic: bool = False) -> pd.DataFrame
         print("[data] Running in offline synthetic-data mode")
         return make_synthetic()
     cache_file = CACHE_DIR / "market_data.csv"
-    expected_cols = [f"{RISK_ASSET}_macd", f"{RISK_ASSET}_ret", f"{CASH_ASSET}_ret"]
+    expected_cols = [
+        f"{RISK_ASSET}_close",
+        f"{LEV_ASSET}_close",
+        f"{INV_ASSET}_close",
+        f"{RISK_ASSET}_macd",
+        *[f"{a}_ret" for a in ASSETS],
+    ]
+    legacy_cols = [f"{RISK_ASSET}_macd", f"{RISK_ASSET}_ret", f"{CASH_ASSET}_ret"]
     if cache_file.exists() and not refresh:
         df = pd.read_csv(cache_file, parse_dates=["date"], index_col="date")
         if all(c in df.columns for c in expected_cols) and len(df) > 200:
             print(f"[data] Loaded cached dataset: {cache_file} ({df.index[0].date()} ~ {df.index[-1].date()})")
             return df[expected_cols]
-    closes = fetch_prices()
-    df = build_from_closes(closes)
-    df.to_csv(cache_file)
-    print(f"[data] Cached dataset to {cache_file} ({df.shape[0]} trading days)")
-    return df
+        missing = [c for c in expected_cols if c not in df.columns]
+        print(f"[data] Upgrading cache to include {missing}...")
+    try:
+        closes = fetch_prices()
+        df = build_from_closes(closes)
+        df.to_csv(cache_file)
+        print(f"[data] Cached dataset to {cache_file} ({df.shape[0]} trading days)")
+        return df
+    except Exception as exc:  # noqa: BLE001
+        if cache_file.exists() and not refresh:
+            df = pd.read_csv(cache_file, parse_dates=["date"], index_col="date")
+            if all(c in df.columns for c in legacy_cols) and len(df) > 200:
+                print(f"[data] Price refresh unavailable ({str(exc)[:60]}); approximating missing leveraged series")
+                r_q = np.expm1(df[f"{RISK_ASSET}_ret"])
+                r_s = np.expm1(df[f"{CASH_ASSET}_ret"])
+                if f"{LEV_ASSET}_ret" not in df.columns:
+                    df[f"{LEV_ASSET}_ret"] = np.log1p(np.clip(3.0 * r_q - 2.0 * r_s - 0.0088 / 252.0, -0.95, None))
+                if f"{INV_ASSET}_ret" not in df.columns:
+                    df[f"{INV_ASSET}_ret"] = np.log1p(np.clip(-3.0 * r_q + r_s - 0.0095 / 252.0, -0.95, None))
+                return df
+        raise

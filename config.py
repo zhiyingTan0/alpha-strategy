@@ -8,13 +8,19 @@ for _d in (CACHE_DIR, RESULTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 # ---------------- Universe ----------------
-# QQQ  = Nasdaq-100 ETF (risky growth asset)
+# QQQ  = Nasdaq-100 ETF (1x underlying signal & core growth asset)
 # SGOV = 0-3 Month US Treasury Bill ETF (cash leg earning T-bill dividend yield)
-ASSETS = ["QQQ", "SGOV"]
+# TQQQ = ProShares UltraPro QQQ (+3x daily leveraged Nasdaq-100 ETF)
+# SQQQ = ProShares UltraPro Short QQQ (-3x daily inverse leveraged Nasdaq-100 ETF)
+ASSETS = ["QQQ", "SGOV", "TQQQ", "SQQQ"]
 RISK_ASSET = "QQQ"
 CASH_ASSET = "SGOV"
+LEV_ASSET = "TQQQ"
+INV_ASSET = "SQQQ"
 RISK_IDX = ASSETS.index(RISK_ASSET)
 CASH_IDX = ASSETS.index(CASH_ASSET)
+LEV_IDX = ASSETS.index(LEV_ASSET)
+INV_IDX = ASSETS.index(INV_ASSET)
 
 # ---------------- Date Range & Trading Costs ----------------
 WARMUP_START = "2015-06-01"       # Pre-history so prior ATH & MACD are warmed up
@@ -41,7 +47,7 @@ REARM_GAIN = 0.04                 # Re-arm MACD sell if running ATH climbs >= +4
 RS_ENTRY_CEILING = 0.95           # Stop buying once price > 0.95 * P1 (also min 5% dip from P1)
 RS_FIRST_REBOUND = 0.05           # First buy triggers at P2 + 0.05 * (P1 - P2)
 RS_NEXT_REBOUND = 0.05            # Subsequent daily buys trigger every +0.05 * (P1 - P2) above last buy
-RS_ADD_WEIGHT = 0.10              # Add +10% QQQ per confirmed rebound step (max 1 add per day)
+RS_ADD_WEIGHT = 0.15              # Add +15% of total fund to QQQ per confirmed rebound step (max 1 add per day)
 # Max cumulative QQQ weight budget by peak-to-trough drawdown (delta / P1):
 RS_DD_CAPS = [
     (0.05, 0.40),  #  5% ~ 10% dip -> cap cumulative QQQ at 40%
@@ -49,3 +55,8 @@ RS_DD_CAPS = [
     (0.15, 0.80),  # 15% ~ 20% dip -> cap cumulative QQQ at 80%
     (0.20, 1.00),  # >= 20% dip    -> allow up to 100% QQQ
 ]
+
+# ---------------- Leveraged (2x / 3x) QQQ 200d-SMA Parameters ----------------
+LEV_MA_WINDOW = 200               # 200-trading-day Simple Moving Average computed on QQQ
+LEV_WAIT_FIRST_CROSS = True       # True = start in SGOV cash and enter on first SMA crossover event
+                                  # False = enter immediately on day 0 based on QQQ vs. 200d SMA regime
