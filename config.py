@@ -11,20 +11,17 @@ for _d in (CACHE_DIR, RESULTS_DIR):
 # QQQ  = Nasdaq-100 ETF (1x underlying signal & core growth asset)
 # SGOV = 0-3 Month US Treasury Bill ETF (cash leg earning T-bill dividend yield)
 # TQQQ = ProShares UltraPro QQQ (+3x daily leveraged Nasdaq-100 ETF)
-# SQQQ = ProShares UltraPro Short QQQ (-3x daily inverse leveraged Nasdaq-100 ETF)
-ASSETS = ["QQQ", "SGOV", "TQQQ", "SQQQ"]
+ASSETS = ["QQQ", "SGOV", "TQQQ"]
 RISK_ASSET = "QQQ"
 CASH_ASSET = "SGOV"
 LEV_ASSET = "TQQQ"
-INV_ASSET = "SQQQ"
 RISK_IDX = ASSETS.index(RISK_ASSET)
 CASH_IDX = ASSETS.index(CASH_ASSET)
 LEV_IDX = ASSETS.index(LEV_ASSET)
-INV_IDX = ASSETS.index(INV_ASSET)
 
 # ---------------- Date Range & Trading Costs ----------------
-WARMUP_START = "2015-06-01"       # Pre-history so prior ATH & MACD are warmed up
-DEFAULT_BACKTEST_START = "2018-01-01"
+WARMUP_START = "2006-06-01"       # Pre-history so 200d SMA, MACD & Oct-2007 ATH warm up before 2008
+DEFAULT_BACKTEST_START = "2008-01-01"
 FEE = 0.0002                      # ~2 bps transaction cost per unit turnover
 
 # ---------------- Laddered Dip & ATH-Exit Parameters ----------------
@@ -56,7 +53,13 @@ RS_DD_CAPS = [
     (0.20, 1.00),  # >= 20% dip    -> allow up to 100% QQQ
 ]
 
-# ---------------- Leveraged (2x / 3x) QQQ 200d-SMA Parameters ----------------
+# ---------------- Leveraged (3x TQQQ) & Hybrid Right-Side Parameters ----------------
 LEV_MA_WINDOW = 200               # 200-trading-day Simple Moving Average computed on QQQ
-LEV_WAIT_FIRST_CROSS = True       # True = start in SGOV cash and enter on first SMA crossover event
-                                  # False = enter immediately on day 0 based on QQQ vs. 200d SMA regime
+LEV_WAIT_FIRST_CROSS = True       # True = Pure TQQQ 200d-SMA starts in SGOV until first upward cross
+HYBRID_TQQQ_STEPS = 4             # Convert QQQ slice -> TQQQ in 4 rungs (25%/50%/75%/100%) from SMA200 -> ATH
+
+# Volatility-calibrated multipliers for Hybrid MACD-Dip -> TQQQ (QQQ daily sigma_d ≈ 1.422%):
+# - Dip trigger uses RS_ENTRY_CEILING = 0.95 (-5.0% ≈ 3.5 * sigma_d)
+MACD_DIP_BUY_CEILING = 0.965      # Allow MACD bull-cross entry up to 0.965 * P1 (-3.5% ≈ 2.5 * sigma_d)
+MACD_PROFIT_BUFFER = 0.07         # Require +7.0% breakout above P1 (≈ 5.0 * sigma_d) before -50% MACD trim
+MACD_REARM_GAIN = 0.05            # Re-arm next -50% MACD trim after +5.0% higher ATH (≈ 3.5 * sigma_d)

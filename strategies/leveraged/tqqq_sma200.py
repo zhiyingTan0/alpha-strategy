@@ -33,7 +33,7 @@ def tqqq_sma200_weights(
     wait_first_cross: bool = LEV_WAIT_FIRST_CROSS,
     return_trades: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, pd.DataFrame]:
-    """Generate daily target weights [w_QQQ, w_SGOV, w_TQQQ, w_SQQQ] across `eval_df`."""
+    """Generate daily target weights [w_QQQ, w_SGOV, w_TQQQ] across `eval_df`."""
     q_close_col = f"{RISK_ASSET}_close"
     t_close_col = f"{LEV_ASSET}_close"
     has_q_close = q_close_col in full_df.columns

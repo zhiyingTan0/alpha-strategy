@@ -1,15 +1,10 @@
-"""Leveraged & Inverse ETF (2x / 3x) Strategy Subpackage (`strategies/leveraged/`).
-
-All strategies in this folder compute trend signals on the unleveraged index (`QQQ`)
-to avoid leveraged volatility-decay distortion, and execute rotations across leveraged
-or inverse ETFs (`TQQQ`, `SQQQ`, etc.) vs. `SGOV` T-bills.
-"""
-from strategies.leveraged.sqqq_sma200 import sqqq_sma200_weights
+"""Leveraged ETF (3x TQQQ) & Hybrid Strategy Subpackage (`strategies/leveraged/`)."""
+from strategies.leveraged.hybrid_rs_tqqq import hybrid_rs_tqqq_weights
+from strategies.leveraged.macd_dip_tqqq import macd_dip_tqqq_weights
 from strategies.leveraged.tqqq_sma200 import tqqq_sma200_weights
-from strategies.leveraged.tqqq_sqqq_sma200 import tqqq_sqqq_sma200_weights
 
 __all__ = [
-    "sqqq_sma200_weights",
+    "hybrid_rs_tqqq_weights",
+    "macd_dip_tqqq_weights",
     "tqqq_sma200_weights",
-    "tqqq_sqqq_sma200_weights",
 ]

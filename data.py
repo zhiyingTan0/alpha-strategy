@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from config import ASSETS, CACHE_DIR, CASH_ASSET, INV_ASSET, LEV_ASSET, RISK_ASSET, WARMUP_START
+from config import ASSETS, CACHE_DIR, CASH_ASSET, LEV_ASSET, RISK_ASSET, WARMUP_START
 
 UA = {"User-Agent": "Mozilla/5.0 (alpha-strategy)"}
 
@@ -62,6 +62,34 @@ def _backfill_sgov(closes: pd.DataFrame, bil: pd.Series | None) -> None:
     closes.loc[pre, CASH_ASSET] = closes.loc[first_valid, CASH_ASSET]
 
 
+def _backfill_tqqq(closes: pd.DataFrame) -> None:
+    """TQQQ launched 2010-02-11; splice 3x daily QQQ net of 2x T-bill financing & 0.95% fee prior to launch."""
+    if LEV_ASSET not in closes.columns or RISK_ASSET not in closes.columns:
+        return
+    first_valid = closes[LEV_ASSET].first_valid_index()
+    if first_valid is None:
+        return
+    pre_loc = closes.index.get_loc(first_valid)
+    if not isinstance(pre_loc, int) or pre_loc <= 0:
+        return
+
+    q_close = closes[RISK_ASSET].ffill().bfill()
+    q_ret = q_close.pct_change().fillna(0.0)
+    if CASH_ASSET in closes.columns and closes[CASH_ASSET].notna().any():
+        c_ret = closes[CASH_ASSET].ffill().bfill().pct_change().fillna(0.0)
+    else:
+        c_ret = pd.Series(0.0, index=closes.index)
+
+    # 3x daily QQQ total return - 2x overnight cash financing - 0.95% annual expense/swap spread
+    synth_ret = (3.0 * q_ret - 2.0 * c_ret - 0.0095 / 252.0).clip(lower=-0.95)
+    anchor_price = float(closes.loc[first_valid, LEV_ASSET])
+    # Chain backwards from `first_valid` so TQQQ price is seamless across 2010-02-11
+    sub_rets = synth_ret.iloc[1 : pre_loc + 1].to_numpy(dtype=float)
+    rev_factors = np.cumprod((1.0 + sub_rets)[::-1])[::-1]
+    pre_prices = anchor_price / rev_factors
+    closes.iloc[:pre_loc, closes.columns.get_loc(LEV_ASSET)] = pre_prices
+
+
 def fetch_prices(start: str = WARMUP_START) -> pd.DataFrame:
     tickers = ASSETS + (["BIL"] if CASH_ASSET == "SGOV" else [])
     try:
@@ -69,6 +97,7 @@ def fetch_prices(start: str = WARMUP_START) -> pd.DataFrame:
         if all(a in closes.columns and closes[a].notna().sum() > 200 for a in ASSETS):
             etf = closes[ASSETS].copy()
             _backfill_sgov(etf, closes["BIL"] if "BIL" in closes.columns else None)
+            _backfill_tqqq(etf)
             print(f"[data] Downloaded dividend-adjusted ETF prices from Yahoo ({len(etf)} days)")
             return etf
     except Exception as exc:  # noqa: BLE001
@@ -86,6 +115,7 @@ def fetch_prices(start: str = WARMUP_START) -> pd.DataFrame:
             bil = None
     etf = pd.DataFrame(cols).sort_index()
     _backfill_sgov(etf, bil)
+    _backfill_tqqq(etf)
     return etf
 
 
@@ -95,7 +125,6 @@ def build_from_closes(closes: pd.DataFrame) -> pd.DataFrame:
     cols: dict[str, pd.Series] = {
         f"{RISK_ASSET}_close": closes[RISK_ASSET],
         f"{LEV_ASSET}_close": closes[LEV_ASSET],
-        f"{INV_ASSET}_close": closes[INV_ASSET],
         f"{RISK_ASSET}_macd": macd_hist(closes[RISK_ASSET]),
     }
     for asset in ASSETS:
@@ -115,16 +144,13 @@ def make_synthetic(seed: int = 7) -> pd.DataFrame:
     q_lr = drifts + vols * rng.standard_normal(n)
     s_lr = np.full(n, 0.00012)
     t_simple = np.clip(3.0 * np.expm1(q_lr) - 2.0 * np.expm1(s_lr) - 0.0088 / 252.0, -0.95, None)
-    sq_simple = np.clip(-3.0 * np.expm1(q_lr) + np.expm1(s_lr) - 0.0095 / 252.0, -0.95, None)
     qqq = pd.Series(100.0 * np.exp(np.cumsum(q_lr)), index=dates)
     sgov = pd.Series(100.0 * np.exp(np.cumsum(s_lr)), index=dates)
     tqqq = pd.Series(50.0 * np.exp(np.cumsum(np.log1p(t_simple))), index=dates)
-    sqqq = pd.Series(50.0 * np.exp(np.cumsum(np.log1p(sq_simple))), index=dates)
     return build_from_closes(pd.DataFrame({
         RISK_ASSET: qqq,
         CASH_ASSET: sgov,
         LEV_ASSET: tqqq,
-        INV_ASSET: sqqq,
     }))
 
 
@@ -136,18 +162,17 @@ def load_dataset(refresh: bool = False, synthetic: bool = False) -> pd.DataFrame
     expected_cols = [
         f"{RISK_ASSET}_close",
         f"{LEV_ASSET}_close",
-        f"{INV_ASSET}_close",
         f"{RISK_ASSET}_macd",
         *[f"{a}_ret" for a in ASSETS],
     ]
     legacy_cols = [f"{RISK_ASSET}_macd", f"{RISK_ASSET}_ret", f"{CASH_ASSET}_ret"]
     if cache_file.exists() and not refresh:
         df = pd.read_csv(cache_file, parse_dates=["date"], index_col="date")
-        if all(c in df.columns for c in expected_cols) and len(df) > 200:
+        warmup_cutoff = pd.Timestamp(WARMUP_START) + pd.Timedelta(days=45)
+        if all(c in df.columns for c in expected_cols) and len(df) > 200 and df.index[0] <= warmup_cutoff:
             print(f"[data] Loaded cached dataset: {cache_file} ({df.index[0].date()} ~ {df.index[-1].date()})")
             return df[expected_cols]
-        missing = [c for c in expected_cols if c not in df.columns]
-        print(f"[data] Upgrading cache to include {missing}...")
+        print(f"[data] Refreshing cache to cover start={WARMUP_START} and columns={expected_cols}...")
     try:
         closes = fetch_prices()
         df = build_from_closes(closes)
@@ -158,12 +183,10 @@ def load_dataset(refresh: bool = False, synthetic: bool = False) -> pd.DataFrame
         if cache_file.exists() and not refresh:
             df = pd.read_csv(cache_file, parse_dates=["date"], index_col="date")
             if all(c in df.columns for c in legacy_cols) and len(df) > 200:
-                print(f"[data] Price refresh unavailable ({str(exc)[:60]}); approximating missing leveraged series")
-                r_q = np.expm1(df[f"{RISK_ASSET}_ret"])
-                r_s = np.expm1(df[f"{CASH_ASSET}_ret"])
+                print(f"[data] Price refresh unavailable ({str(exc)[:60]}); approximating {LEV_ASSET} from legacy cache")
                 if f"{LEV_ASSET}_ret" not in df.columns:
+                    r_q = np.expm1(df[f"{RISK_ASSET}_ret"])
+                    r_s = np.expm1(df[f"{CASH_ASSET}_ret"])
                     df[f"{LEV_ASSET}_ret"] = np.log1p(np.clip(3.0 * r_q - 2.0 * r_s - 0.0088 / 252.0, -0.95, None))
-                if f"{INV_ASSET}_ret" not in df.columns:
-                    df[f"{INV_ASSET}_ret"] = np.log1p(np.clip(-3.0 * r_q + r_s - 0.0095 / 252.0, -0.95, None))
                 return df
         raise

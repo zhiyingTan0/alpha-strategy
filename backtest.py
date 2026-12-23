@@ -24,11 +24,11 @@ from config import (
     CASH_IDX,
     DEFAULT_BACKTEST_START,
     FEE,
-    INV_ASSET,
-    INV_IDX,
     LEV_ASSET,
     LEV_IDX,
     LEV_MA_WINDOW,
+    MACD_PROFIT_BUFFER,
+    PROFIT_BUFFER,
     RESULTS_DIR,
     RISK_ASSET,
     RISK_IDX,
@@ -64,15 +64,52 @@ def perf_stats(equity: np.ndarray, weights: np.ndarray, avg_to: float) -> dict[s
     peak = np.maximum.accumulate(equity)
     mdd = float(np.max(1.0 - equity / peak))
     return {
-        "total return": f"{equity[-1] / equity[0] - 1.0:+.1%}",
-        "annualized return": f"{mu:+.1%}",
-        "annualized volatility": f"{vol:.1%}",
+        "Total Ret": f"{equity[-1] / equity[0] - 1.0:+.1%}",
+        "Ann Ret": f"{mu:+.1%}",
+        "Ann Vol": f"{vol:.1%}",
         "Sharpe": f"{mu / vol:+.2f}",
         "Sortino": f"{mu / downside:+.2f}",
-        "max drawdown": f"{mdd:.1%}",
-        "avg daily turnover": f"{avg_to:.2%}",
-        "avg risk weight": f"{(1.0 - weights[:, CASH_IDX]).mean():.1%}",
+        "Max DD": f"{mdd:.1%}",
+        "Turnover": f"{avg_to:.2%}",
+        "Avg Risk Wt": f"{(1.0 - weights[:, CASH_IDX]).mean():.1%}",
     }
+
+
+SHORT_NAMES = {
+    "Hybrid MACD-Dip -> TQQQ": "MACD-Dip->TQQQ",
+    "Hybrid Right-Side -> TQQQ": "Hybrid RS->TQQQ",
+    "Right-Side Rebound Ladder": "Right-Side 1x",
+    "Laddered Dip & ATH-Exit": "Left-Side Dip",
+    "TQQQ 200d-SMA (3x Bull)": "TQQQ 200d-SMA",
+    f"{RISK_ASSET} Buy & Hold": f"{RISK_ASSET} Buy&Hold",
+}
+
+
+def _short_name(name: str) -> str:
+    return SHORT_NAMES.get(name, name if len(name) <= 16 else name[:15] + "…")
+
+
+def _format_ascii_table(headers: list[str], table_rows: list[list[str]], left_align_first: bool = True) -> str:
+    """Render a compact, non-wrapping ASCII table with column dividers."""
+    widths = [len(h) for h in headers]
+    for row in table_rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(cells: list[str]) -> str:
+        parts = []
+        for i, cell in enumerate(cells):
+            if i == 0 and left_align_first:
+                parts.append(cell.ljust(widths[i]))
+            else:
+                parts.append(cell.rjust(widths[i]))
+        return " | ".join(parts)
+
+    sep = "-+-".join("-" * w for w in widths)
+    lines = [fmt_row(headers), sep]
+    for row in table_rows:
+        lines.append(fmt_row(row))
+    return "\n".join(lines)
 
 
 def plot_position_vs_price(
@@ -185,46 +222,57 @@ def plot_position_vs_price(
     print(f"[plot] Saved {strat_name} position vs. {RISK_ASSET} chart -> {out_path}")
 
 
-def plot_switch_vs_price(
+def plot_hybrid_vs_price(
     full_df: pd.DataFrame,
+    pre_df: pd.DataFrame,
     eval_df: pd.DataFrame,
     strat_w: np.ndarray,
     strat_eq: np.ndarray,
     bh_eq: np.ndarray,
     out_path,
-    strat_name: str = "TQQQ/SQQQ 200d-SMA Switch",
+    strat_name: str = "Hybrid Right-Side -> TQQQ",
+    strat_color: str = "#7c3aed",
+    buy_label: str = "Right-Side Add",
+    profit_buf: float = PROFIT_BUFFER,
 ) -> None:
-    """Save 2-panel chart for combined TQQQ (+100%) <-> SQQQ (-100%) 200d-SMA switch strategy."""
+    """Save 2-panel chart showing Hybrid Right-Side <-> TQQQ equity and stacked QQQ + TQQQ weights."""
     close_col = f"{RISK_ASSET}_close"
     has_close = close_col in full_df.columns
     p_all = full_df[close_col] if has_close else np.exp(full_df[f"{RISK_ASSET}_ret"].cumsum())
     p_eval_raw = p_all.loc[eval_df.index].to_numpy(dtype=float)
     q0 = float(p_eval_raw[0])
     q_sub = p_eval_raw / q0
+    pre_max = float(p_all.loc[pre_df.index].max()) if len(pre_df) > 0 else q0
+    ath_sub = np.maximum(pre_max / q0, np.maximum.accumulate(q_sub))
     sma_sub = p_all.rolling(LEV_MA_WINDOW, min_periods=1).mean().loc[eval_df.index].to_numpy(dtype=float) / q0
 
+    w_qqq = strat_w[:, RISK_IDX] * 100.0
     w_tqqq = strat_w[:, LEV_IDX] * 100.0
-    w_sqqq = strat_w[:, INV_IDX] * 100.0
-    net_dir = w_tqqq - w_sqqq  # +100 = 100% TQQQ, 0 = SGOV, -100 = 100% SQQQ
-    tqqq_entry = np.where((w_tqqq > 1e-6) & (np.roll(w_tqqq, 1) <= 1e-6))[0]
-    if len(tqqq_entry) > 0 and tqqq_entry[0] == 0 and w_tqqq[0] <= 1e-6:
-        tqqq_entry = tqqq_entry[1:]
-    sqqq_entry = np.where((w_sqqq > 1e-6) & (np.roll(w_sqqq, 1) <= 1e-6))[0]
-    if len(sqqq_entry) > 0 and sqqq_entry[0] == 0 and w_sqqq[0] <= 1e-6:
-        sqqq_entry = sqqq_entry[1:]
+    w_tot = w_qqq + w_tqqq
+
+    dw_tot = np.diff(w_tot, prepend=0.0)
+    dw_tqqq = np.diff(w_tqqq, prepend=0.0)
+    rs_buy_idx = np.where(dw_tot > 1e-6)[0]
+    rot_tqqq_idx = np.where((dw_tot <= 1e-6) & (dw_tqqq > 1e-6))[0]
+    profit_sell_idx = np.where(dw_tot < -1e-6)[0]
 
     dates = eval_df.index
     use_log = len(eval_df) > 750
     fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(12, 6.8), sharex=True, gridspec_kw={"height_ratios": [1.75, 1.0]}
+        2, 1, figsize=(12, 7.0), sharex=True, gridspec_kw={"height_ratios": [1.75, 1.0]}
     )
-    ax1.plot(dates, bh_eq, label=f"{RISK_ASSET} Buy & Hold", color="#dc2626", linewidth=1.7)
-    ax1.plot(dates, sma_sub, label=f"{RISK_ASSET} {LEV_MA_WINDOW}d SMA", color="#64748b", linestyle="--", linewidth=1.3)
-    ax1.plot(dates, strat_eq, label=strat_name, color="#0891b2", linewidth=2.2)
-    if len(tqqq_entry) > 0:
-        ax1.scatter(dates[tqqq_entry], q_sub[tqqq_entry], marker="^", s=50, color="#16a34a", zorder=6, label=f"All-in {LEV_ASSET} (+3x)")
-    if len(sqqq_entry) > 0:
-        ax1.scatter(dates[sqqq_entry], q_sub[sqqq_entry], marker="v", s=50, color="#9333ea", zorder=6, label=f"All-in {INV_ASSET} (-3x)")
+    ax1.plot(dates, bh_eq, label=f"{RISK_ASSET} Buy & Hold", color="#dc2626", linewidth=1.6)
+    ax1.plot(dates, ath_sub, label=f"{RISK_ASSET} Running ATH", color="#94a3b8", linestyle=":", linewidth=1.1)
+    ax1.plot(dates, sma_sub, label=f"{RISK_ASSET} {LEV_MA_WINDOW}d SMA", color="#64748b", linestyle="--", linewidth=1.25)
+    ax1.plot(dates, strat_eq, label=strat_name, color=strat_color, linewidth=2.3)
+
+    if len(rs_buy_idx) > 0:
+        ax1.scatter(dates[rs_buy_idx], q_sub[rs_buy_idx], marker="^", s=46, color="#2563eb", zorder=6, label=buy_label)
+    if len(rot_tqqq_idx) > 0:
+        ax1.scatter(dates[rot_tqqq_idx], q_sub[rot_tqqq_idx], marker="^", s=44, color="#16a34a", zorder=6, label=f"Step Rotate {RISK_ASSET}->{LEV_ASSET}")
+    if len(profit_sell_idx) > 0:
+        ax1.scatter(dates[profit_sell_idx], q_sub[profit_sell_idx], marker="v", s=58, color="#db2777", zorder=7, label=f"ATH+{profit_buf:.0%} & MACD Trim (-50%)")
+
     if use_log:
         ax1.set_yscale("log")
     if has_close:
@@ -232,23 +280,22 @@ def plot_switch_vs_price(
         secax.set_ylabel(f"{RISK_ASSET} Price ($)")
     ax1.set_ylabel("Equity / Price" + (" (log scale)" if use_log else ""))
     ax1.set_title(f"{strat_name} vs. {RISK_ASSET} ({dates[0].date()} ~ {dates[-1].date()})")
-    ax1.legend(loc="upper left", fontsize=8.5, ncol=2)
+    ax1.legend(loc="upper left", fontsize=8.3, ncol=2)
     ax1.grid(True, alpha=0.25, which="both")
 
-    ax2.step(dates, net_dir, where="post", color="#0f172a", linewidth=1.3)
-    ax2.fill_between(dates, 0, np.maximum(0.0, net_dir), step="post", color="#16a34a", alpha=0.25, label=f"+100% {LEV_ASSET}")
-    ax2.fill_between(dates, 0, np.minimum(0.0, net_dir), step="post", color="#9333ea", alpha=0.25, label=f"-100% ({INV_ASSET})")
-    ax2.axhline(0.0, color="#94a3b8", linewidth=0.9, linestyle=":")
-    ax2.set_ylim(-110, 110)
-    ax2.set_ylabel("3x Regime (+TQQQ / -SQQQ %)")
+    ax2.fill_between(dates, 0, w_qqq, step="post", color="#2563eb", alpha=0.35, label=f"1x {RISK_ASSET} Weight (%)")
+    ax2.fill_between(dates, w_qqq, w_tot, step="post", color="#16a34a", alpha=0.38, label=f"3x {LEV_ASSET} Weight (%)")
+    ax2.step(dates, w_tot, where="post", color="#4c1d95", linewidth=1.4, label="Total Equity Budget (100% - SGOV)")
+    ax2.set_ylim(-3, 105)
+    ax2.set_ylabel("Stacked Allocation (%)")
     ax2.set_xlabel("Date")
-    ax2.legend(loc="upper left", fontsize=8.5, ncol=2)
+    ax2.legend(loc="upper left", fontsize=8.3, ncol=3)
     ax2.grid(True, alpha=0.25)
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=140)
     plt.close(fig)
-    print(f"[plot] Saved {strat_name} regime chart -> {out_path}")
+    print(f"[plot] Saved {strat_name} stacked allocation chart -> {out_path}")
 
 
 def plot_equity_and_drawdown(
@@ -260,11 +307,11 @@ def plot_equity_and_drawdown(
     dates = eval_df.index
     use_log = len(eval_df) > 750
     colors = {
+        "Hybrid MACD-Dip -> TQQQ": "#0891b2",
+        "Hybrid Right-Side -> TQQQ": "#7c3aed",
         "Right-Side Rebound Ladder": "#2563eb",
         "Laddered Dip & ATH-Exit": "#d97706",
         "TQQQ 200d-SMA (3x Bull)": "#16a34a",
-        "SQQQ 200d-SMA (3x Bear)": "#9333ea",
-        "TQQQ/SQQQ 200d-SMA Switch": "#0891b2",
         f"{RISK_ASSET} Buy & Hold": "#dc2626",
     }
     palette = ["#16a34a", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
@@ -345,28 +392,50 @@ def main() -> None:
         rows.append(pd.Series(perf_stats(eq, w, avg_to), name=name))
 
     d0, d1 = eval_df.index[0].date(), eval_df.index[-1].date()
+    perf_df = pd.DataFrame(rows)
+    perf_headers = ["Strategy", *perf_df.columns.tolist()]
+    perf_rows = [[str(idx), *[str(v) for v in perf_df.loc[idx]]] for idx in perf_df.index]
     print(f"\n===== Overall Backtest Performance ({d0} ~ {d1}, {len(eval_df)} trading days) =====")
-    print(pd.DataFrame(rows).to_string())
+    print(_format_ascii_table(perf_headers, perf_rows, left_align_first=True))
 
-    # Year-by-year breakdown
-    print("\n===== Year-by-Year Return & Average Risk Weight =====")
-    yr_rows = []
+    # Year-by-year breakdown split into two compact, readable tables (Return & Avg Risk Weight)
+    strat_names = list(curves.keys())
+    short_headers = ["Year", *[_short_name(n) for n in strat_names]]
+    yr_ret_rows: list[list[str]] = []
+    yr_wt_rows: list[list[str]] = []
+
     idx_years = eval_df.index.year
     for yr in sorted(idx_years.unique()):
         mask = np.asarray(idx_years == yr)
         pos = np.where(mask)[0]
         i0, i1 = int(pos[0]), int(pos[-1])
-        rec = {"Year": yr}
-        for name, eq in curves.items():
-            # Base value is end of prior year (i0 - 1) if available, else day i0
-            base_idx = max(0, i0 - 1) if i0 > 0 else 0
+        base_idx = max(0, i0 - 1) if i0 > 0 else 0
+
+        ret_cells = [str(yr)]
+        wt_cells = [str(yr)]
+        for name in strat_names:
+            eq = curves[name]
             r_yr = eq[i1] / eq[base_idx] - 1.0
-            rec[f"{name} Ret"] = f"{r_yr:+.1%}"
-        for name, w_arr in weights_map.items():
-            if name != f"{RISK_ASSET} Buy & Hold":
-                rec[f"{name} AvgWt"] = f"{(1.0 - w_arr[mask, CASH_IDX]).mean():.1%}"
-        yr_rows.append(rec)
-    print(pd.DataFrame(yr_rows).set_index("Year").to_string())
+            ret_cells.append(f"{r_yr:+.1%}")
+
+            w_arr = weights_map[name]
+            tot_risk = float((1.0 - w_arr[mask, CASH_IDX]).mean())
+            q_wt = float(w_arr[mask, RISK_IDX].mean())
+            t_wt = float(w_arr[mask, LEV_IDX].mean())
+            # If strategy mixes both 1x QQQ and 3x TQQQ, show breakdown `Tot% (Q/T)`
+            if q_wt > 1e-4 and t_wt > 1e-4:
+                wt_cells.append(f"{tot_risk:5.1%} ({q_wt:2.0%}/{t_wt:2.0%})")
+            else:
+                wt_cells.append(f"{tot_risk:.1%}")
+
+        yr_ret_rows.append(ret_cells)
+        yr_wt_rows.append(wt_cells)
+
+    print("\n===== Year-by-Year Annual Return =====")
+    print(_format_ascii_table(short_headers, yr_ret_rows, left_align_first=False))
+
+    print("\n===== Year-by-Year Average Risk Weight (Non-Cash %; Hybrid shows Total (QQQ/TQQQ)) =====")
+    print(_format_ascii_table(short_headers, yr_wt_rows, left_align_first=False))
 
     for name, trades_df in trades_map.items():
         slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in name).strip("_")
@@ -390,6 +459,29 @@ def main() -> None:
             print(shown.to_string(index=False))
 
     bh_name = f"{RISK_ASSET} Buy & Hold"
+    if "Hybrid MACD-Dip -> TQQQ" in weights_map and bh_name in curves:
+        plot_hybrid_vs_price(
+            full_df, pre_df, eval_df,
+            weights_map["Hybrid MACD-Dip -> TQQQ"],
+            curves["Hybrid MACD-Dip -> TQQQ"],
+            curves[bh_name],
+            RESULTS_DIR / "macd_dip_tqqq_vs_qqq.png",
+            strat_name="Hybrid MACD-Dip -> TQQQ",
+            strat_color="#0891b2",
+            buy_label="MACD Bull Cross -> Dip Cap",
+            profit_buf=MACD_PROFIT_BUFFER,
+        )
+    if "Hybrid Right-Side -> TQQQ" in weights_map and bh_name in curves:
+        plot_hybrid_vs_price(
+            full_df, pre_df, eval_df,
+            weights_map["Hybrid Right-Side -> TQQQ"],
+            curves["Hybrid Right-Side -> TQQQ"],
+            curves[bh_name],
+            RESULTS_DIR / "hybrid_rs_tqqq_vs_qqq.png",
+            strat_name="Hybrid Right-Side -> TQQQ",
+            strat_color="#7c3aed",
+            buy_label=f"Right-Side Add (+{RS_ADD_WEIGHT:.0%})",
+        )
     if "Right-Side Rebound Ladder" in weights_map and bh_name in curves:
         plot_position_vs_price(
             full_df, pre_df, eval_df,
@@ -427,31 +519,6 @@ def main() -> None:
             pos_asset=LEV_ASSET,
             ma_window=LEV_MA_WINDOW,
             ma_type="SMA",
-        )
-    if "SQQQ 200d-SMA (3x Bear)" in weights_map and bh_name in curves:
-        plot_position_vs_price(
-            full_df, pre_df, eval_df,
-            weights_map["SQQQ 200d-SMA (3x Bear)"],
-            curves["SQQQ 200d-SMA (3x Bear)"],
-            curves[bh_name],
-            RESULTS_DIR / "sqqq_sma200_position_vs_qqq.png",
-            strat_name="SQQQ 200d-SMA (3x Bear)",
-            strat_color="#9333ea",
-            buy_label=f"QQQ < 200d SMA -> Buy 100% {INV_ASSET}",
-            sell_label=f"QQQ > 200d SMA -> Sell 100% {INV_ASSET}",
-            pos_idx=INV_IDX,
-            pos_asset=INV_ASSET,
-            ma_window=LEV_MA_WINDOW,
-            ma_type="SMA",
-        )
-    if "TQQQ/SQQQ 200d-SMA Switch" in weights_map and bh_name in curves:
-        plot_switch_vs_price(
-            full_df, eval_df,
-            weights_map["TQQQ/SQQQ 200d-SMA Switch"],
-            curves["TQQQ/SQQQ 200d-SMA Switch"],
-            curves[bh_name],
-            RESULTS_DIR / "tqqq_sqqq_switch_vs_qqq.png",
-            strat_name="TQQQ/SQQQ 200d-SMA Switch",
         )
     plot_equity_and_drawdown(
         eval_df,
